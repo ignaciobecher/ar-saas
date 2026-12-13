@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Resend } from 'resend';
+import { sendViaSequenzy } from './sequenzy';
 
 export interface SendMailOptions {
   to: string | string[];
@@ -18,25 +19,49 @@ export interface SendMailOptions {
 @Injectable()
 export class MailService {
   private readonly resend: Resend | null;
+  private readonly sequenzyApiKey: string | null;
+  private readonly sequenzyApiUrl?: string;
   private readonly logger = new Logger(MailService.name);
   private readonly fromEmail: string;
   private readonly fromName: string;
 
   constructor(private readonly configService: ConfigService) {
-    const apiKey = this.configService.get<string>('RESEND_API_KEY');
-    const fromEmail = this.configService.get<string>('RESEND_FROM_EMAIL');
+    const provider = this.configService.get<string>('EMAIL_PROVIDER')?.toLowerCase();
+    const resendKey = this.configService.get<string>('RESEND_API_KEY');
+    const sequenzyKey = this.configService.get<string>('SEQUENZY_API_KEY');
+    const fromEmail =
+      this.configService.get<string>('SEQUENZY_FROM_EMAIL') ??
+      this.configService.get<string>('RESEND_FROM_EMAIL');
 
-    const isRealKey = apiKey && !apiKey.includes('cambiar') && apiKey.startsWith('re_') && apiKey.length > 10;
-    const isRealEmail = fromEmail && !fromEmail.includes('cambiar') && fromEmail.includes('@');
+    const isRealResendKey =
+      Boolean(resendKey) &&
+      !resendKey!.includes('cambiar') &&
+      resendKey!.startsWith('re_') &&
+      resendKey!.length > 10;
+    const isRealSequenzyKey =
+      Boolean(sequenzyKey) && !sequenzyKey!.includes('cambiar') && sequenzyKey!.length > 5;
+    const isRealEmail =
+      Boolean(fromEmail) && !fromEmail!.includes('cambiar') && fromEmail!.includes('@');
 
-    if (isRealKey && isRealEmail) {
-      this.resend = new Resend(apiKey!);
+    const useSequenzy =
+      provider === 'sequenzy' ||
+      (provider !== 'resend' && isRealSequenzyKey && !isRealResendKey);
+
+    if (useSequenzy && isRealSequenzyKey && isRealEmail) {
+      this.resend = null;
+      this.sequenzyApiKey = sequenzyKey!;
+      this.sequenzyApiUrl = this.configService.get<string>('SEQUENZY_API_URL');
+      this.fromEmail = fromEmail!;
+    } else if (!useSequenzy && isRealResendKey && isRealEmail) {
+      this.resend = new Resend(resendKey!);
+      this.sequenzyApiKey = null;
       this.fromEmail = fromEmail!;
     } else {
       this.resend = null;
+      this.sequenzyApiKey = null;
       this.fromEmail = '';
       this.logger.warn(
-        'RESEND_API_KEY o RESEND_FROM_EMAIL no configurados — los emails no se enviarán.',
+        'RESEND_API_KEY / SEQUENZY_API_KEY o FROM_EMAIL no configurados — los emails no se enviarán.',
       );
     }
 
@@ -44,10 +69,37 @@ export class MailService {
   }
 
   get isConfigured(): boolean {
-    return this.resend !== null;
+    return this.resend !== null || this.sequenzyApiKey !== null;
   }
 
   async send(options: SendMailOptions): Promise<{ id: string }> {
+    if (this.sequenzyApiKey) {
+      try {
+        const { emailSendId } = await sendViaSequenzy(
+          {
+            from: options.from ?? `${this.fromName} <${this.fromEmail}>`,
+            to: Array.isArray(options.to) ? options.to : [options.to],
+            subject: options.subject,
+            html: options.html,
+            replyTo: options.replyTo,
+            attachments: options.attachments,
+          },
+          {
+            apiKey: this.sequenzyApiKey,
+            apiUrl: this.sequenzyApiUrl,
+          },
+        );
+        this.logger.log(`Email enviado via Sequenzy a ${options.to} [id=${emailSendId}]`);
+        return { id: emailSendId ?? '' };
+      } catch (err) {
+        this.logger.error(
+          `Excepción al enviar email via Sequenzy a ${options.to}`,
+          err instanceof Error ? err.stack : String(err),
+        );
+        return { id: '' };
+      }
+    }
+
     if (!this.resend) {
       this.logger.warn(`Email a ${options.to} omitido (sin proveedor configurado).`);
       return { id: '' };
